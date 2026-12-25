@@ -13,6 +13,17 @@
   #seek{flex:1}
   h2{font-size:17px;margin:20px 0 4px}
   a{color:#ffd23f;font-size:18px}
+  #wrap{position:relative;background:#111820;border-radius:8px}
+  #wrap::after{content:"";position:absolute;left:50%;top:0;bottom:0;width:2px;background:#fff;pointer-events:none}
+  #tl{overflow-x:auto;padding:4px 0}
+  #tracks{position:relative;height:178px;margin:0 50%}
+  #tracks div{position:absolute;box-sizing:border-box;height:36px;overflow:hidden;white-space:nowrap;font-size:13px;line-height:34px;padding:0 4px;border:1px solid #111820;border-radius:6px;-webkit-user-select:none;user-select:none}
+  #tracks .tick{top:0;height:18px;line-height:18px;border:0;color:#8696a8}
+  #tracks .vid{top:20px;height:52px;background:#35506b auto 100% repeat-x;text-shadow:0 0 4px #000}
+  #tracks .snd{top:74px;background:#236b73;touch-action:none}
+  #tracks .txt{top:108px;background:#c8701f;touch-action:none}
+  #tracks .bgm{top:142px;background:#57478c}
+  #tracks .sel{border:3px solid #fff;line-height:30px}
 </style>
 </head>
 <body>
@@ -26,6 +37,9 @@
     <input id="seek" type="range" min="0" max="0" step="0.1" value="0">
     <span id="time">0.0秒</span>
   </div>
+
+  <div id="wrap"><div id="tl"><div id="tracks"></div></div></div>
+  <div class="row"><button id="split">✂ 白い線で分割</button><button id="del" disabled>選んだものを削除</button><span>指で左右に動かして時間を移動。テロップと効果音はドラッグで移動できます。</span></div>
 
   <h2>動画（上から順につながります）</h2>
   <label class="pick">動画を追加<input id="files" type="file" accept="video/*" multiple hidden></label>
@@ -72,7 +86,7 @@
 const $ = id => document.getElementById(id);
 const v = $('v'), cv = $('cv'), g = cv.getContext('2d');
 let clips = [], texts = [], cur = 0, playing = false, rec = null, loading = false;
-let audioCtx, audioOut, gain, fontFamily = 'sans-serif';
+let vgain, audioCtx, audioOut, gain, fontFamily = 'sans-serif';
 let musicBuf = null, musicSrc = null, sfx = [], fired = new Set(), sfxPlaying = [];
 
 const total = () => clips.reduce((s, c) => s + c.dur, 0);
@@ -92,13 +106,35 @@ function stopMusic() {
   if (musicSrc) musicSrc.stop();
   musicSrc = null;
 }
-function playSfx(buf) {
-  const node = audioCtx.createBufferSource();
-  node.buffer = buf;
-  node.connect(audioOut);
-  node.connect(audioCtx.destination);
-  node.start();
-  sfxPlaying.push(node);
+const rateOf = x => ({ high: 1.4, low: 0.75 })[x.fx] || 1;
+function playSfx(x) {
+  const src = audioCtx.createBufferSource(), out = audioCtx.createGain();
+  src.buffer = x.buf;
+  src.playbackRate.value = rateOf(x);
+  src.connect(out);
+  let lfo;
+  if (x.fx === 'shake') { // 声の高さと大きさを細かく揺らす
+    lfo = audioCtx.createOscillator();
+    lfo.frequency.value = 9;
+    const pitch = audioCtx.createGain(), volume = audioCtx.createGain();
+    pitch.gain.value = 0.06;
+    volume.gain.value = 0.35;
+    lfo.connect(pitch).connect(src.playbackRate);
+    lfo.connect(volume).connect(out.gain);
+    lfo.start();
+  }
+  if (x.fx === 'echo') {
+    const delay = audioCtx.createDelay(), back = audioCtx.createGain();
+    delay.delayTime.value = 0.22;
+    back.gain.value = 0.45;
+    src.connect(delay);
+    delay.connect(back).connect(delay);
+    delay.connect(out);
+  }
+  out.connect(audioOut);
+  out.connect(audioCtx.destination);
+  src.start();
+  sfxPlaying.push({ stop() { src.stop(); if (lfo) lfo.stop(); out.disconnect(); } });
 }
 async function decode(file) {
   initAudio();
@@ -112,8 +148,10 @@ function initAudio() {
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     const src = audioCtx.createMediaElementSource(v);
     audioOut = audioCtx.createMediaStreamDestination();
-    src.connect(audioOut);
-    src.connect(audioCtx.destination);
+    vgain = audioCtx.createGain();
+    src.connect(vgain);
+    vgain.connect(audioOut);
+    vgain.connect(audioCtx.destination);
     gain = audioCtx.createGain();
     gain.gain.value = +$('vol').value;
     gain.connect(audioOut);
@@ -164,7 +202,10 @@ $('files').onchange = async e => {
       });
       ({ dur, errorCode } = await probe(url));
     }
-    if (dur) clips.push({ name: f.name, url, len: dur, in: 0, out: dur, dur });
+    if (dur) {
+      clips.push({ name: f.name, url, len: dur, in: 0, out: dur, dur });
+      thumb(clips[clips.length - 1]);
+    }
     else $('msg').textContent = `${f.name} は読み込めませんでした（両方式とも失敗、エラー${errorCode}、形式 ${f.type || '不明'}、${(f.size / 1048576).toFixed(0)}MB）`;
   }
   e.target.value = '';
@@ -214,7 +255,18 @@ function refresh() {
       row.append(label);
     });
   });
+  [...$('clips').children].forEach((row, i) => {
+    const slider = Object.assign(document.createElement('input'), { type: 'range', min: 0, max: 2, step: 0.05 });
+    slider.value = clips[i].vol ?? 1;
+    const label = document.createElement('label'), value = document.createElement('span');
+    const show = () => { value.textContent = Math.round(slider.value * 100) + '%'; };
+    slider.oninput = () => { clips[i].vol = +slider.value; show(); };
+    show();
+    label.append('音量', slider, value);
+    row.append(label);
+  });
   $('seek').max = total();
+  renderTL();
 }
 
 function reload() {
@@ -228,19 +280,29 @@ $('music').onchange = async e => {
   if (!f || rec) return;
   stop();
   const buf = await decode(f);
-  if (buf) { musicBuf = buf; $('musicName').textContent = f.name; }
+  if (buf) { musicBuf = buf; $('musicName').textContent = f.name; renderTL(); }
 };
 $('noMusic').onclick = () => {
   if (rec) return;
   stopMusic();
   musicBuf = null;
   $('musicName').textContent = 'なし';
+  renderTL();
 };
 function showSfx() {
+  renderTL();
   list($('sfxList'), sfx, x => `${x.at}秒 ${x.name}`, [
-    ['試し聞き', i => { initAudio(); setTimeout(() => playSfx(sfx[i].buf)); }],
+    ['試し聞き', i => { initAudio(); setTimeout(() => playSfx(sfx[i])); }],
     ['削除', i => { sfx.splice(i, 1); setTimeout(showSfx); }]
   ]);
+  [...$('sfxList').children].forEach((row, i) => {
+    const select = document.createElement('select');
+    [['', 'エフェクトなし'], ['shake', '震える'], ['echo', 'エコー'], ['high', '高い声'], ['low', '低い声']]
+      .forEach(([value, name]) => select.append(new Option(name, value)));
+    select.value = sfx[i].fx || '';
+    select.onchange = () => { if (rec) return; stop(); sfx[i].fx = select.value; renderTL(); };
+    row.append(select);
+  });
 }
 $('sfxFile').onchange = async e => {
   const f = e.target.files[0];
@@ -271,6 +333,128 @@ $('size').onchange = () => {
   [cv.width, cv.height] = $('size').value.split('x').map(Number);
 };
 
+const PPS = 70, tl = $('tl');
+let selected = null, manual = false, idle;
+
+function block(cls, start, len, label, item, move) {
+  const d = Object.assign(document.createElement('div'), { className: cls, textContent: label });
+  d.style.left = start * PPS + 'px';
+  d.style.width = Math.max(len * PPS, 24) + 'px';
+  if (item && item === selected?.item) d.classList.add('sel');
+  if (item) d.onpointerdown = e => {
+    if (rec) return;
+    const x = e.clientX;
+    let shift = 0;
+    if (move) {
+      d.setPointerCapture(e.pointerId);
+      d.onpointermove = ev => { shift = ev.clientX - x; d.style.left = start * PPS + shift + 'px'; };
+    }
+    d.onpointerup = ev => {
+      d.onpointermove = null;
+      if (Math.abs(ev.clientX - x) > 6) {
+        if (!move) return;
+        stop();
+        move(Math.round(Math.max(0, start + shift / PPS) * 10) / 10);
+        refresh();
+        showSfx();
+      } else {
+        selected = { item, cls };
+        $('del').disabled = false;
+        renderTL();
+      }
+    };
+  };
+  $('tracks').append(d);
+  return d;
+}
+
+function renderTL() {
+  $('tracks').replaceChildren();
+  $('tracks').style.width = total() * PPS + 'px';
+  for (let i = 0; i <= total(); i++) block('tick', i, 1, i + '秒');
+  clips.forEach((c, i) => {
+    const d = block('vid', startOf(i), c.dur, c.name, c);
+    if (c.thumb) d.style.backgroundImage = `url(${c.thumb})`;
+  });
+  sfx.forEach(x => block('snd', x.at, x.buf.duration / rateOf(x), '♪ ' + x.name, x, t => { x.at = t; }));
+  texts.forEach(x => block('txt', x.from, x.to - x.from, x.text, x, t => {
+    x.to = Math.round((t + x.to - x.from) * 10) / 10;
+    x.from = t;
+  }));
+  if (musicBuf && clips.length) block('bgm', 0, total(), 'BGM ' + $('musicName').textContent);
+}
+
+$('del').onclick = () => {
+  if (rec || !selected) return;
+  stop();
+  const list = { vid: clips, snd: sfx, txt: texts }[selected.cls];
+  const i = list.indexOf(selected.item);
+  if (i >= 0) list.splice(i, 1);
+  if (selected.cls === 'vid') { cur = 0; reload(); }
+  selected = null;
+  $('del').disabled = true;
+  refresh();
+  showSfx();
+};
+
+$('split').onclick = () => {
+  if (rec || loading || !clips.length) return;
+  stop();
+  const c = clips[cur], cut = v.currentTime;
+  if (cut - c.in < 0.1 || c.out - cut < 0.1) {
+    alert('分割したい場所に白い線を合わせてください（動画の端では分割できません）。');
+    return;
+  }
+  clips.splice(cur + 1, 0, { ...c, in: cut, dur: c.out - cut });
+  c.out = cut;
+  c.dur = cut - c.in;
+  refresh();
+  load(cur + 1);
+};
+
+function seekTo(t) {
+  let i = 0;
+  while (i < clips.length - 1 && t >= clips[i].dur) t -= clips[i++].dur;
+  t = Math.min(t, clips[i].dur - 0.05);
+  if (i === cur) v.currentTime = clips[i].in + t;
+  else load(i, t);
+}
+function scrubbed() {
+  const t = Math.min(total(), Math.max(0, tl.scrollLeft / PPS));
+  if (!loading) seekTo(t);
+  $('from').value = $('sfxAt').value = t.toFixed(1);
+  $('to').value = (t + 3).toFixed(1);
+}
+function settle() {
+  clearTimeout(idle);
+  idle = setTimeout(() => { if (manual && clips.length) scrubbed(); manual = false; }, 300);
+}
+tl.onpointerdown = tl.ontouchstart = e => {
+  if (rec || !clips.length || e.target.matches('.snd,.txt')) return;
+  manual = true;
+  clearTimeout(idle);
+  stop();
+};
+tl.onscroll = () => { if (manual) { scrubbed(); settle(); } };
+tl.onpointerup = tl.ontouchend = () => { if (manual) settle(); };
+
+function thumb(clip) {
+  const t = document.createElement('video');
+  t.muted = t.playsInline = true;
+  t.preload = 'auto';
+  t.onloadedmetadata = () => { t.currentTime = Math.min(0.5, clip.len / 2); };
+  t.onseeked = () => {
+    const c = document.createElement('canvas');
+    c.height = 52;
+    c.width = Math.round(52 * t.videoWidth / t.videoHeight) || 92;
+    c.getContext('2d').drawImage(t, 0, 0, c.width, c.height);
+    clip.thumb = c.toDataURL('image/jpeg', 0.6);
+    renderTL();
+  };
+  t.src = clip.url;
+  t.load();
+}
+
 $('addText').onclick = () => {
   const text = $('text').value.trim(), from = +$('from').value, to = +$('to').value;
   if (!text || to <= from) { $('msg').textContent = '文字を入力し、終了を開始より後にしてください。'; return; }
@@ -281,6 +465,7 @@ $('addText').onclick = () => {
 
 function draw() {
   const W = cv.width, H = cv.height;
+  if (vgain && clips[cur]) vgain.gain.value = clips[cur].vol ?? 1;
   if (playing && !loading && clips[cur] && v.currentTime >= clips[cur].out - 0.03) next();
   if (!loading) {
     g.fillStyle = '#000';
@@ -303,8 +488,9 @@ function draw() {
       g.fillText(x.text, W / 2, H * x.y, W - 60);
     });
     if (playing) sfx.forEach(x => {
-      if (!fired.has(x) && t >= x.at) { fired.add(x); playSfx(x.buf); }
+      if (!fired.has(x) && t >= x.at) { fired.add(x); playSfx(x); }
     });
+    if (!manual) $('tl').scrollLeft = t * 70;
     $('seek').value = t;
     $('time').textContent = t.toFixed(1) + '秒';
   }
