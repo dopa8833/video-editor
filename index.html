@@ -6,7 +6,7 @@
 <style>
   body{margin:0;background:#17202b;color:#eef3f8;font-family:-apple-system,sans-serif}
   main{max-width:760px;margin:auto;padding:12px}
-  canvas{width:100%;max-height:55vh;object-fit:contain;background:#000}
+  canvas{display:block;margin:auto;max-width:100%;max-height:55vh;background:#000}
   button,input,select,.pick{font-size:16px;padding:10px;border-radius:8px;border:1px solid #526377;background:#243244;color:#eef3f8}
   button.main{background:#ffd23f;color:#17202b;font-weight:bold}
   .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
@@ -18,6 +18,9 @@
 <body>
 <main>
   <canvas id="cv" width="1280" height="720"></canvas>
+  <div class="row">
+    <label>画面の形<select id="size"><option value="1280x720">横 1280×720</option><option value="720x1280">縦 720×1280</option><option value="1080x1080">正方形 1080×1080</option></select></label>
+  </div>
   <div class="row">
     <button id="play">再生</button>
     <input id="seek" type="range" min="0" max="0" step="0.1" value="0">
@@ -42,6 +45,7 @@
     <label class="pick">効果音を追加<input id="sfxFile" type="file" accept="audio/*,.mp3,.m4a,.wav" hidden></label>
   </div>
   <div id="sfxList"></div>
+  <p>ゆっくりボイス：<a href="https://forest.watch.impress.co.jp/docs/news/2143093.html" target="_blank">公式のAquesTalkPlayer Web（紹介記事）</a>で声を作ってWAVで保存し、「効果音を追加」で読み込みます。</p>
 
   <h2>テロップ</h2>
   <div class="row">
@@ -52,7 +56,7 @@
     <input id="text" placeholder="文字を入力">
     <label>開始<input id="from" type="number" value="0" min="0" step="0.5" style="width:70px">秒</label>
     <label>終了<input id="to" type="number" value="3" min="0" step="0.5" style="width:70px">秒</label>
-    <select id="pos"><option value="640">下</option><option value="360">中央</option><option value="80">上</option></select>
+    <select id="pos"><option value="0.88">下</option><option value="0.5">中央</option><option value="0.12">上</option></select>
     <input id="color" type="color" value="#ffffff">
     <button id="addText">テロップを追加</button>
   </div>
@@ -73,7 +77,7 @@ let musicBuf = null, musicSrc = null, sfx = [], fired = new Set(), sfxPlaying = 
 
 const total = () => clips.reduce((s, c) => s + c.dur, 0);
 const startOf = i => clips.slice(0, i).reduce((s, c) => s + c.dur, 0);
-const now = () => clips.length ? startOf(cur) + v.currentTime : 0;
+const now = () => clips.length ? startOf(cur) + Math.max(0, v.currentTime - clips[cur].in) : 0;
 
 function startMusic() {
   stopMusic();
@@ -124,7 +128,7 @@ function load(i, offset = 0) {
   return new Promise(done => {
     v.onloadeddata = () => {
       v.onseeked = () => { loading = false; done(); };
-      v.currentTime = offset || 0.001;
+      v.currentTime = clips[i].in + offset || 0.001;
     };
     v.src = clips[i].url;
     v.load();
@@ -160,7 +164,7 @@ $('files').onchange = async e => {
       });
       ({ dur, errorCode } = await probe(url));
     }
-    if (dur) clips.push({ name: f.name, url, dur });
+    if (dur) clips.push({ name: f.name, url, len: dur, in: 0, out: dur, dur });
     else $('msg').textContent = `${f.name} は読み込めませんでした（両方式とも失敗、エラー${errorCode}、形式 ${f.type || '不明'}、${(f.size / 1048576).toFixed(0)}MB）`;
   }
   e.target.value = '';
@@ -189,6 +193,27 @@ function refresh() {
     ['削除', i => clips.splice(i, 1)]
   ]);
   list($('texts'), texts, t => `${t.from}〜${t.to}秒 ${t.text}`, [['削除', i => texts.splice(i, 1)]]);
+  [...$('clips').children].forEach((row, i) => {
+    const c = clips[i];
+    [['in', 'ここから'], ['out', 'ここまで']].forEach(([key, name]) => {
+      const input = Object.assign(document.createElement('input'), { type: 'number', step: 0.1, min: 0, value: +c[key].toFixed(1) });
+      input.style.width = '70px';
+      input.onchange = () => {
+        if (rec) return refresh();
+        stop();
+        const x = Math.min(Math.max(+input.value, 0), c.len);
+        if (key === 'in' ? x < c.out : x > c.in) c[key] = x;
+        else $('msg').textContent = '「ここまで」は「ここから」より後の秒数にしてください。';
+        c.dur = c.out - c.in;
+        cur = i;
+        refresh();
+        load(i);
+      };
+      const label = document.createElement('label');
+      label.append(name, input, '秒');
+      row.append(label);
+    });
+  });
   $('seek').max = total();
 }
 
@@ -241,6 +266,11 @@ $('font').onchange = async e => {
   }
 };
 
+$('size').onchange = () => {
+  if (rec) return;
+  [cv.width, cv.height] = $('size').value.split('x').map(Number);
+};
+
 $('addText').onclick = () => {
   const text = $('text').value.trim(), from = +$('from').value, to = +$('to').value;
   if (!text || to <= from) { $('msg').textContent = '文字を入力し、終了を開始より後にしてください。'; return; }
@@ -250,13 +280,15 @@ $('addText').onclick = () => {
 };
 
 function draw() {
+  const W = cv.width, H = cv.height;
+  if (playing && !loading && clips[cur] && v.currentTime >= clips[cur].out - 0.03) next();
   if (!loading) {
     g.fillStyle = '#000';
-    g.fillRect(0, 0, 1280, 720);
+    g.fillRect(0, 0, W, H);
     if (clips.length && v.videoWidth) {
-      const s = Math.min(1280 / v.videoWidth, 720 / v.videoHeight);
-      const w = v.videoWidth * s, h = v.videoHeight * s;
-      g.drawImage(v, (1280 - w) / 2, (720 - h) / 2, w, h);
+      const k = Math.min(W / v.videoWidth, H / v.videoHeight);
+      const w = v.videoWidth * k, h = v.videoHeight * k;
+      g.drawImage(v, (W - w) / 2, (H - h) / 2, w, h);
     }
     const t = now();
     g.font = '64px ' + fontFamily;
@@ -266,9 +298,9 @@ function draw() {
     g.lineJoin = 'round';
     g.strokeStyle = '#000';
     texts.filter(x => t >= x.from && t < x.to).forEach(x => {
-      g.strokeText(x.text, 640, x.y, 1200);
+      g.strokeText(x.text, W / 2, H * x.y, W - 60);
       g.fillStyle = x.color;
-      g.fillText(x.text, 640, x.y, 1200);
+      g.fillText(x.text, W / 2, H * x.y, W - 60);
     });
     if (playing) sfx.forEach(x => {
       if (!fired.has(x) && t >= x.at) { fired.add(x); playSfx(x.buf); }
@@ -297,10 +329,11 @@ function stop() {
   $('play').textContent = '再生';
 }
 
-v.onended = async () => {
-  if (!playing) return;
+async function next() {
+  if (!playing || loading) return;
   if (cur + 1 < clips.length) {
     if (rec) rec.pause();
+    v.pause();
     stopMusic();
     await load(cur + 1);
     startMusic();
@@ -310,13 +343,14 @@ v.onended = async () => {
     stop();
     if (rec) rec.stop();
   }
-};
+}
+v.onended = next;
 
 $('play').onclick = async () => {
   if (!clips.length || rec || loading) return;
   initAudio();
   if (playing) return stop();
-  if (v.ended && cur === clips.length - 1) await load(0);
+  if (now() >= total() - 0.1) await load(0);
   start();
 };
 
