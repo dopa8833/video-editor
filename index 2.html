@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<style>
+  body{margin:0;background:#17202b;color:#eef3f8;font-family:-apple-system,sans-serif}
+  main{max-width:760px;margin:auto;padding:12px}
+  canvas{width:100%;max-height:55vh;object-fit:contain;background:#000}
+  button,input,select,.pick{font-size:16px;padding:10px;border-radius:8px;border:1px solid #526377;background:#243244;color:#eef3f8}
+  button.main{background:#ffd23f;color:#17202b;font-weight:bold}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+  #seek{flex:1}
+  h2{font-size:17px;margin:20px 0 4px}
+  a{color:#ffd23f;font-size:18px}
+</style>
+</head>
+<body>
+<main>
+  <canvas id="cv" width="1280" height="720"></canvas>
+  <div class="row">
+    <button id="play">再生</button>
+    <input id="seek" type="range" min="0" max="0" step="0.1" value="0">
+    <span id="time">0.0秒</span>
+  </div>
+
+  <h2>動画（上から順につながります）</h2>
+  <label class="pick">動画を追加<input id="files" type="file" accept="video/*" multiple hidden></label>
+  <div id="clips"></div>
+
+  <h2>音楽（BGM）</h2>
+  <div class="row">
+    <label class="pick">音楽を選ぶ<input id="music" type="file" accept="audio/*,.mp3,.m4a,.wav" hidden></label>
+    <span id="musicName">なし</span>
+    <label>音量<input id="vol" type="range" min="0" max="1" step="0.05" value="0.3"></label>
+    <button id="noMusic">音楽を外す</button>
+  </div>
+  <audio id="m" loop preload="auto"></audio>
+
+  <h2>テロップ</h2>
+  <div class="row">
+    <label class="pick">けいふぉんとを読み込む<input id="font" type="file" accept=".ttf,.otf" hidden></label>
+    <span id="fontName">未読み込み（標準の文字で表示）</span>
+  </div>
+  <div class="row">
+    <input id="text" placeholder="文字を入力">
+    <label>開始<input id="from" type="number" value="0" min="0" step="0.5" style="width:70px">秒</label>
+    <label>終了<input id="to" type="number" value="3" min="0" step="0.5" style="width:70px">秒</label>
+    <select id="pos"><option value="640">下</option><option value="360">中央</option><option value="80">上</option></select>
+    <input id="color" type="color" value="#ffffff">
+    <button id="addText">テロップを追加</button>
+  </div>
+  <div id="texts"></div>
+
+  <h2>書き出し</h2>
+  <button id="export" class="main">動画を書き出す</button>
+  <p id="msg">書き出しは動画の長さと同じ時間がかかります。画面を開いたままにしてください。</p>
+  <p id="result"></p>
+  <video id="v" playsinline preload="auto" style="position:fixed;width:1px;height:1px;opacity:0;bottom:0"></video>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const v = $('v'), cv = $('cv'), g = cv.getContext('2d');
+let clips = [], texts = [], cur = 0, playing = false, rec = null, loading = false;
+let audioCtx, audioOut, gain, fontFamily = 'sans-serif';
+const m = $('m');
+
+const total = () => clips.reduce((s, c) => s + c.dur, 0);
+const startOf = i => clips.slice(0, i).reduce((s, c) => s + c.dur, 0);
+const now = () => clips.length ? startOf(cur) + v.currentTime : 0;
+
+function initAudio() {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = audioCtx.createMediaElementSource(v);
+    audioOut = audioCtx.createMediaStreamDestination();
+    src.connect(audioOut);
+    src.connect(audioCtx.destination);
+    gain = audioCtx.createGain();
+    gain.gain.value = +$('vol').value;
+    audioCtx.createMediaElementSource(m).connect(gain);
+    gain.connect(audioOut);
+    gain.connect(audioCtx.destination);
+  }
+  audioCtx.resume();
+}
+
+function load(i, offset = 0) {
+  cur = i;
+  loading = true;
+  return new Promise(done => {
+    v.onloadeddata = () => {
+      v.onseeked = () => { loading = false; done(); };
+      v.currentTime = offset || 0.001;
+    };
+    v.src = clips[i].url;
+    v.load();
+  });
+}
+
+function probe(url) {
+  return new Promise(ok => {
+    const t = document.createElement('video');
+    t.preload = 'metadata';
+    t.muted = true;
+    t.playsInline = true;
+    t.onloadedmetadata = () => ok({ dur: t.duration });
+    t.onerror = () => ok({ dur: 0, errorCode: t.error ? t.error.code : '不明' });
+    t.src = url;
+    t.load();
+  });
+}
+
+$('files').onchange = async e => {
+  stop();
+  for (const f of e.target.files) {
+    // MOVはMP4扱いにして読み込み、失敗したら別の方式（データURL）で再挑戦する
+    const blob = new Blob([f], { type: f.type === 'video/quicktime' ? 'video/mp4' : f.type });
+    let url = URL.createObjectURL(blob);
+    let { dur, errorCode } = await probe(url);
+    if (!dur) {
+      url = await new Promise(ok => {
+        const reader = new FileReader();
+        reader.onload = () => ok(reader.result);
+        reader.onerror = () => ok('');
+        reader.readAsDataURL(blob);
+      });
+      ({ dur, errorCode } = await probe(url));
+    }
+    if (dur) clips.push({ name: f.name, url, dur });
+    else $('msg').textContent = `${f.name} は読み込めませんでした（両方式とも失敗、エラー${errorCode}、形式 ${f.type || '不明'}、${(f.size / 1048576).toFixed(0)}MB）`;
+  }
+  e.target.value = '';
+  refresh();
+  reload();
+};
+
+function list(box, items, label, buttons) {
+  box.innerHTML = '';
+  items.forEach((item, i) => {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.append(Object.assign(document.createElement('span'), { textContent: label(item) }));
+    buttons.forEach(([name, fn]) => {
+      const b = Object.assign(document.createElement('button'), { textContent: name });
+      b.onclick = () => { if (rec) return; stop(); fn(i); refresh(); if (box.id === 'clips') reload(); };
+      row.append(b);
+    });
+    box.append(row);
+  });
+}
+
+function refresh() {
+  list($('clips'), clips, c => `${c.name}（${c.dur.toFixed(1)}秒）`, [
+    ['上へ', i => { if (i) [clips[i - 1], clips[i]] = [clips[i], clips[i - 1]]; }],
+    ['削除', i => clips.splice(i, 1)]
+  ]);
+  list($('texts'), texts, t => `${t.from}〜${t.to}秒 ${t.text}`, [['削除', i => texts.splice(i, 1)]]);
+  $('seek').max = total();
+}
+
+function reload() {
+  if (clips.length) load(0);
+  else { v.removeAttribute('src'); v.load(); cur = 0; loading = false; }
+}
+
+$('music').onchange = e => {
+  const f = e.target.files[0];
+  if (!f || rec) return;
+  stop();
+  m.src = URL.createObjectURL(f);
+  $('musicName').textContent = f.name;
+  e.target.value = '';
+};
+$('noMusic').onclick = () => {
+  if (rec) return;
+  m.pause();
+  m.removeAttribute('src');
+  m.load();
+  $('musicName').textContent = 'なし';
+};
+$('vol').oninput = () => { if (gain) gain.gain.value = +$('vol').value; };
+
+$('font').onchange = async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  try {
+    const face = new FontFace('userfont', await f.arrayBuffer());
+    await face.load();
+    document.fonts.add(face);
+    fontFamily = 'userfont';
+    $('fontName').textContent = f.name + ' を使用中';
+  } catch {
+    $('fontName').textContent = '読み込めませんでした。zipを展開してkeifont.ttfを選んでください。';
+  }
+};
+
+$('addText').onclick = () => {
+  const text = $('text').value.trim(), from = +$('from').value, to = +$('to').value;
+  if (!text || to <= from) { $('msg').textContent = '文字を入力し、終了を開始より後にしてください。'; return; }
+  texts.push({ text, from, to, y: +$('pos').value, color: $('color').value });
+  $('text').value = '';
+  refresh();
+};
+
+function draw() {
+  if (!loading) {
+    g.fillStyle = '#000';
+    g.fillRect(0, 0, 1280, 720);
+    if (clips.length && v.videoWidth) {
+      const s = Math.min(1280 / v.videoWidth, 720 / v.videoHeight);
+      const w = v.videoWidth * s, h = v.videoHeight * s;
+      g.drawImage(v, (1280 - w) / 2, (720 - h) / 2, w, h);
+    }
+    const t = now();
+    g.font = '64px ' + fontFamily;
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.lineWidth = 10;
+    g.lineJoin = 'round';
+    g.strokeStyle = '#000';
+    texts.filter(x => t >= x.from && t < x.to).forEach(x => {
+      g.strokeText(x.text, 640, x.y, 1200);
+      g.fillStyle = x.color;
+      g.fillText(x.text, 640, x.y, 1200);
+    });
+    $('seek').value = t;
+    $('time').textContent = t.toFixed(1) + '秒';
+  }
+  requestAnimationFrame(draw);
+}
+draw();
+
+async function start() {
+  playing = true;
+  $('play').textContent = '停止';
+  if (m.src) {
+    if (m.duration) m.currentTime = now() % m.duration;
+    m.play().catch(() => {});
+  }
+  await v.play();
+}
+
+function stop() {
+  playing = false;
+  v.pause();
+  m.pause();
+  $('play').textContent = '再生';
+}
+
+v.onended = async () => {
+  if (!playing) return;
+  if (cur + 1 < clips.length) {
+    if (rec) rec.pause();
+    m.pause();
+    await load(cur + 1);
+    if (m.src) m.play().catch(() => {});
+    await v.play();
+    if (rec) rec.resume();
+  } else {
+    stop();
+    if (rec) rec.stop();
+  }
+};
+
+$('play').onclick = async () => {
+  if (!clips.length || rec || loading) return;
+  initAudio();
+  if (playing) return stop();
+  if (v.ended && cur === clips.length - 1) await load(0);
+  start();
+};
+
+$('seek').oninput = () => {
+  if (!clips.length || rec || loading) return;
+  stop();
+  let t = +$('seek').value, i = 0;
+  while (i < clips.length - 1 && t >= clips[i].dur) t -= clips[i++].dur;
+  load(i, t);
+};
+
+$('export').onclick = async () => {
+  if (!clips.length || rec || loading) return;
+  if (!window.MediaRecorder || !cv.captureStream) {
+    $('msg').textContent = 'このブラウザは書き出しに対応していません。iPadOSを更新してください。';
+    return;
+  }
+  initAudio();
+  stop();
+  v.play().catch(() => {});  // iPadで音声つき再生を許可するため
+  v.pause();
+  if (m.src) { m.play().catch(() => {}); m.pause(); }
+  await load(0);
+  const stream = new MediaStream([
+    ...cv.captureStream(30).getVideoTracks(),
+    ...audioOut.stream.getAudioTracks()
+  ]);
+  const type = ['video/mp4', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t));
+  const data = [];
+  rec = new MediaRecorder(stream, type ? { mimeType: type } : {});
+  rec.ondataavailable = e => data.push(e.data);
+  rec.onstop = () => {
+    const blob = new Blob(data, { type: rec.mimeType });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'movie.' + (rec.mimeType.includes('mp4') ? 'mp4' : 'webm');
+    a.textContent = '完成した動画を保存';
+    $('result').replaceChildren(a);
+    $('msg').textContent = '書き出しが終わりました。';
+    rec = null;
+  };
+  $('msg').textContent = '書き出し中です。このままお待ちください。';
+  rec.start();
+  start();
+};
+</script>
+</body>
+</html>
