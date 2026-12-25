@@ -16,13 +16,14 @@
   #wrap{position:relative;background:#111820;border-radius:8px}
   #wrap::after{content:"";position:absolute;left:50%;top:0;bottom:0;width:2px;background:#fff;pointer-events:none}
   #tl{overflow-x:auto;padding:4px 0}
-  #tracks{position:relative;height:178px;margin:0 50%}
+  #tracks{position:relative;height:214px;margin:0 50%}
   #tracks div{position:absolute;box-sizing:border-box;height:36px;overflow:hidden;white-space:nowrap;font-size:13px;line-height:34px;padding:0 4px;border:1px solid #111820;border-radius:6px;-webkit-user-select:none;user-select:none}
   #tracks .tick{top:0;height:18px;line-height:18px;border:0;color:#8696a8}
   #tracks .vid{top:20px;height:52px;background:#35506b auto 100% repeat-x;text-shadow:0 0 4px #000}
   #tracks .snd{top:74px;background:#236b73;touch-action:none}
   #tracks .txt{top:108px;background:#c8701f;touch-action:none}
   #tracks .bgm{top:142px;background:#57478c}
+  #tracks .pic{top:176px;background:#2f7d4a;touch-action:none}
   #tracks .sel{border:3px solid #fff;line-height:30px}
 </style>
 </head>
@@ -61,6 +62,11 @@
   <div id="sfxList"></div>
   <p>ゆっくりボイス：<a href="https://forest.watch.impress.co.jp/docs/news/2143093.html" target="_blank">公式のAquesTalkPlayer Web（紹介記事）</a>で声を作ってWAVで保存し、「効果音を追加」で読み込みます。</p>
 
+  <h2>立ち絵・画像</h2>
+  <label class="pick">画像を追加<input id="imgFile" type="file" accept="image/*" multiple hidden></label>
+  <p>背景が透明なPNGなら、立ち絵がきれいに重なります。上の画面で画像を指で動かせます。</p>
+  <div id="imgs"></div>
+
   <h2>テロップ</h2>
   <div class="row">
     <label class="pick">けいふぉんとを読み込む<input id="font" type="file" accept=".ttf,.otf" hidden></label>
@@ -76,11 +82,11 @@
     <label>外フチ<input id="outer" type="color" value="#ffffff"></label>
     <label><input id="useOuter" type="checkbox">外フチあり</label>
     <label>大きさ<input id="fsize" type="range" min="40" max="140" value="64"></label>
-    <label>動き<select id="anim"><option value="">なし</option><option value="pop">ポンッと出る</option><option value="shake">震える</option><option value="wave">波打つ</option><option value="fade">ふわっと出る</option><option value="slide">下からスライド</option><option value="type">1文字ずつ</option></select></label>
-    <button id="pink">ピンク風にする</button>
-    <button id="apply">選んだテロップに適用</button>
+    <label>動き<select id="anim"><option value="">なし</option><option value="pop">ポンッと出る</option><option value="shake">震える</option><option value="wave">波打つ</option><option value="fade">ふわっと出る</option><option value="slide">下からスライド</option><option value="type">1文字ずつ</option><option value="bounce">はねる</option><option value="boom">ドーンと出る</option><option value="spin">くるっと出る</option><option value="beat">ドキドキ</option></select></label>
+        <button id="apply">選んだテロップに適用</button>
     <button id="addText">テロップを追加</button>
   </div>
+  <div class="row">テンプレ：<span id="templates" class="row"></span></div>
   <div id="texts"></div>
 
   <h2>書き出し</h2>
@@ -94,7 +100,7 @@ const $ = id => document.getElementById(id);
 const v = $('v'), cv = $('cv'), g = cv.getContext('2d');
 let clips = [], texts = [], cur = 0, playing = false, rec = null, loading = false;
 let vgain, audioCtx, audioOut, gain, fontFamily = 'sans-serif';
-let musicBuf = null, musicSrc = null, sfx = [], fired = new Set(), sfxPlaying = [];
+let images = [], dragging = null, musicBuf = null, musicSrc = null, sfx = [], fired = new Set(), sfxPlaying = [];
 
 const total = () => clips.reduce((s, c) => s + c.dur, 0);
 const startOf = i => clips.slice(0, i).reduce((s, c) => s + c.dur, 0);
@@ -273,6 +279,33 @@ function refresh() {
     label.append('音量', slider, value);
     row.append(label);
   });
+  list($('imgs'), images, x => x.name, [
+    ['左右反転', i => { images[i].flip = !images[i].flip; }],
+    ['手前へ', i => images.push(...images.splice(i, 1))],
+    ['削除', i => images.splice(i, 1)]
+  ]);
+  [...$('imgs').children].forEach((row, i) => {
+    const x = images[i];
+    const slider = Object.assign(document.createElement('input'), { type: 'range', min: 0.1, max: 1.5, step: 0.05 });
+    slider.value = x.size;
+    slider.oninput = () => { x.size = +slider.value; };
+    const label = document.createElement('label');
+    label.append('大きさ', slider);
+    row.append(label);
+    [['from', '開始'], ['to', '終了']].forEach(([key, name]) => {
+      const input = Object.assign(document.createElement('input'), { type: 'number', step: 0.5, min: 0, value: +x[key].toFixed(1) });
+      input.style.width = '70px';
+      input.onchange = () => {
+        const v2 = Math.max(0, +input.value);
+        if (key === 'from' ? v2 < x.to : v2 > x.from) x[key] = v2;
+        refresh();
+      };
+      const l = document.createElement('label');
+      l.append(name, input, '秒');
+      row.append(l);
+    });
+  });
+  cv.style.touchAction = images.length ? 'none' : 'auto';
   $('seek').max = total();
   renderTL();
 }
@@ -398,13 +431,17 @@ function renderTL() {
     x.to = Math.round((t + x.to - x.from) * 10) / 10;
     x.from = t;
   }));
+  images.forEach(x => block('pic', x.from, x.to - x.from, x.name, x, t => {
+    x.to = t + x.to - x.from;
+    x.from = t;
+  }));
   if (musicBuf && clips.length) block('bgm', 0, total(), 'BGM ' + $('musicName').textContent);
 }
 
 $('del').onclick = () => {
   if (rec || !selected) return;
   stop();
-  const list = { vid: clips, snd: sfx, txt: texts }[selected.cls];
+  const list = { vid: clips, snd: sfx, txt: texts, pic: images }[selected.cls];
   const i = list.indexOf(selected.item);
   if (i >= 0) list.splice(i, 1);
   if (selected.cls === 'vid') { cur = 0; reload(); }
@@ -431,15 +468,17 @@ $('split').onclick = () => {
 };
 
 function splitItem(x, cls, t) {
-  const start = cls === 'txt' ? x.from : x.at;
-  const end = cls === 'txt' ? x.to : x.at + lenOf(x) / rateOf(x);
+  const timed = cls === 'txt' || cls === 'pic';
+  const start = timed ? x.from : x.at;
+  const end = timed ? x.to : x.at + lenOf(x) / rateOf(x);
   if (t - start < 0.1 || end - t < 0.1) {
     alert('選んだブロックの途中に白い線を合わせてください。');
     return;
   }
   const at = Math.round(t * 100) / 100;
-  if (cls === 'txt') {
-    texts.splice(texts.indexOf(x) + 1, 0, { ...x, from: at });
+  if (timed) {
+    const items = cls === 'txt' ? texts : images;
+    items.splice(items.indexOf(x) + 1, 0, { ...x, from: at });
     x.to = at;
   } else {
     const first = (at - x.at) * rateOf(x);
@@ -468,7 +507,7 @@ function settle() {
   idle = setTimeout(() => { if (manual && clips.length) scrubbed(); manual = false; }, 300);
 }
 tl.onpointerdown = tl.ontouchstart = e => {
-  if (rec || !clips.length || e.target.matches('.snd,.txt')) return;
+  if (rec || !clips.length || e.target.matches('.snd,.txt,.pic')) return;
   manual = true;
   clearTimeout(idle);
   stop();
@@ -493,13 +532,31 @@ function thumb(clip) {
   t.load();
 }
 
-$('pink').onclick = () => {
-  $('color').value = '#ffd1ee';
-  $('edge').value = '#000000';
-  $('outer').value = '#ffd1ee';
-  $('useOuter').checked = true;
-  $('fsize').value = 90;
-};
+// [名前, 文字, フチ, 外フチ, 大きさ, 動き, 位置]
+[['お手本ピンク', '#ffd1ee', '#000000', '#ffd1ee', 90, '', 0.88],
+ ['ツッコミ', '#ffe600', '#000000', '#ff2b2b', 110, 'boom', 0.5],
+ ['びっくり', '#ff3030', '#ffffff', '#000000', 110, 'shake', 0.5],
+ ['かわいい', '#ffffff', '#ff5fa8', '#ffffff', 85, 'bounce', 0.88],
+ ['ゆっくり解説', '#ffffff', '#1d4ed8', '', 64, 'type', 0.88],
+ ['わくわく', '#7cffcb', '#000000', '#ffffff', 90, 'wave', 0.5],
+ ['ときめき', '#ff7ac8', '#ffffff', '#7a1f55', 90, 'beat', 0.5],
+ ['タイトル', '#ffffff', '#000000', '#ffb000', 120, 'spin', 0.12]
+].forEach(([name, color, edge, outer, size, anim, y]) => {
+  const b = Object.assign(document.createElement('button'), { textContent: name });
+  b.onclick = () => {
+    $('color').value = color;
+    $('edge').value = edge;
+    $('useOuter').checked = !!outer;
+    if (outer) $('outer').value = outer;
+    $('fsize').value = size;
+    $('anim').value = anim;
+    $('pos').value = y;
+    $('msg').textContent = name + ' を選びました。';
+    [...$('templates').children].forEach(x => { x.className = x === b ? 'main' : ''; });
+  };
+  $('templates').append(b);
+});
+
 $('apply').onclick = () => {
   if (rec) return;
   if (selected?.cls !== 'txt' || !texts.includes(selected.item)) {
@@ -508,6 +565,43 @@ $('apply').onclick = () => {
   }
   Object.assign(selected.item, styleNow());
 };
+
+$('imgFile').onchange = async e => {
+  const files = [...e.target.files];
+  e.target.value = '';
+  if (rec) return;
+  for (const f of files) {
+    const img = new Image();
+    img.src = URL.createObjectURL(f);
+    try { await img.decode(); } catch { alert(f.name + ' は読み込めませんでした。'); continue; }
+    const from = Math.round(now() * 10) / 10;
+    images.push({ name: f.name, img, x: 0.8, y: 0.65, size: 0.65, from, to: total() > from ? total() : from + 5 });
+  }
+  refresh();
+};
+
+function point(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+}
+cv.onpointerdown = e => {
+  if (rec) return;
+  const p = point(e), t = now();
+  const item = [...images].reverse().find(x => {
+    const b = boxOf(x);
+    return t >= x.from && t < x.to && Math.abs(p.x * cv.width - b.cx) < b.w / 2 && Math.abs(p.y * cv.height - b.cy) < b.h / 2;
+  });
+  if (!item) return;
+  dragging = { item, dx: item.x - p.x, dy: item.y - p.y };
+  cv.setPointerCapture(e.pointerId);
+};
+cv.onpointermove = e => {
+  if (!dragging) return;
+  const p = point(e);
+  dragging.item.x = p.x + dragging.dx;
+  dragging.item.y = p.y + dragging.dy;
+};
+cv.onpointerup = cv.onpointercancel = () => { dragging = null; };
 
 $('addText').onclick = () => {
   const text = $('text').value.trim(), from = +$('from').value, to = +$('to').value;
@@ -536,7 +630,11 @@ function drawText(x, age) {
   if (x.anim === 'shake') { dx = Math.sin(age * 55) * 6; dy = Math.cos(age * 47) * 5; }
   if (x.anim === 'fade') g.globalAlpha = Math.min(1, age / 0.5);
   if (x.anim === 'slide') dy = (1 - p) * 80;
+  if (x.anim === 'bounce') dy = -Math.abs(Math.sin(age * 7)) * 30;
+  if (x.anim === 'boom') zoom = 1 + (1 - p) * 1.8;
+  if (x.anim === 'beat') zoom = 1 + Math.max(0, Math.sin(age * 9)) * 0.12;
   g.translate(W / 2 + dx, H * x.y + dy);
+  if (x.anim === 'spin') { g.rotate((1 - p) * Math.PI * 2); zoom = 0.2 + p * 0.8; }
   g.scale(k * zoom, k * zoom);
   const chars = [...x.text];
   const shown = x.anim === 'type' ? Math.floor(age / 0.08) + 1 : chars.length;
@@ -556,6 +654,11 @@ function drawText(x, age) {
   g.restore();
 }
 
+function boxOf(x) {
+  const h = cv.height * x.size, w = h * x.img.width / x.img.height;
+  return { cx: cv.width * x.x, cy: cv.height * x.y, w, h };
+}
+
 function draw() {
   const W = cv.width, H = cv.height;
   if (vgain && clips[cur]) vgain.gain.value = clips[cur].vol ?? 1;
@@ -569,6 +672,14 @@ function draw() {
       g.drawImage(v, (W - w) / 2, (H - h) / 2, w, h);
     }
     const t = now();
+    images.filter(x => t >= x.from && t < x.to).forEach(x => {
+      const b = boxOf(x);
+      g.save();
+      g.translate(b.cx, b.cy);
+      if (x.flip) g.scale(-1, 1);
+      g.drawImage(x.img, -b.w / 2, -b.h / 2, b.w, b.h);
+      g.restore();
+    });
     texts.filter(x => t >= x.from && t < x.to).forEach(x => drawText(x, t - x.from));
     if (playing) sfx.forEach(x => {
       if (!fired.has(x) && t >= x.at) { fired.add(x); playSfx(x); }
