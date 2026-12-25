@@ -35,7 +35,13 @@
     <label>音量<input id="vol" type="range" min="0" max="1" step="0.05" value="0.3"></label>
     <button id="noMusic">音楽を外す</button>
   </div>
-  <audio id="m" loop preload="auto"></audio>
+
+  <h2>効果音</h2>
+  <div class="row">
+    <label>鳴らす時間<input id="sfxAt" type="number" value="0" min="0" step="0.5" style="width:70px">秒</label>
+    <label class="pick">効果音を追加<input id="sfxFile" type="file" accept="audio/*,.mp3,.m4a,.wav" hidden></label>
+  </div>
+  <div id="sfxList"></div>
 
   <h2>テロップ</h2>
   <div class="row">
@@ -63,13 +69,41 @@ const $ = id => document.getElementById(id);
 const v = $('v'), cv = $('cv'), g = cv.getContext('2d');
 let clips = [], texts = [], cur = 0, playing = false, rec = null, loading = false;
 let audioCtx, audioOut, gain, fontFamily = 'sans-serif';
-const m = $('m');
+let musicBuf = null, musicSrc = null, sfx = [], fired = new Set(), sfxPlaying = [];
 
 const total = () => clips.reduce((s, c) => s + c.dur, 0);
 const startOf = i => clips.slice(0, i).reduce((s, c) => s + c.dur, 0);
 const now = () => clips.length ? startOf(cur) + v.currentTime : 0;
 
+function startMusic() {
+  stopMusic();
+  if (!musicBuf) return;
+  musicSrc = audioCtx.createBufferSource();
+  musicSrc.buffer = musicBuf;
+  musicSrc.loop = true;
+  musicSrc.connect(gain);
+  musicSrc.start(0, now() % musicBuf.duration);
+}
+function stopMusic() {
+  if (musicSrc) musicSrc.stop();
+  musicSrc = null;
+}
+function playSfx(buf) {
+  const node = audioCtx.createBufferSource();
+  node.buffer = buf;
+  node.connect(audioOut);
+  node.connect(audioCtx.destination);
+  node.start();
+  sfxPlaying.push(node);
+}
+async function decode(file) {
+  initAudio();
+  try { return await audioCtx.decodeAudioData(await file.arrayBuffer()); }
+  catch { $('msg').textContent = file.name + ' は読み込めませんでした。mp3かm4aを選んでください。'; alert($('msg').textContent); return null; }
+}
+
 function initAudio() {
+  if (navigator.audioSession) navigator.audioSession.type = 'playback'; // 消音モードでも鳴らす
   if (!audioCtx) {
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     const src = audioCtx.createMediaElementSource(v);
@@ -78,7 +112,6 @@ function initAudio() {
     src.connect(audioCtx.destination);
     gain = audioCtx.createGain();
     gain.gain.value = +$('vol').value;
-    audioCtx.createMediaElementSource(m).connect(gain);
     gain.connect(audioOut);
     gain.connect(audioCtx.destination);
   }
@@ -164,20 +197,33 @@ function reload() {
   else { v.removeAttribute('src'); v.load(); cur = 0; loading = false; }
 }
 
-$('music').onchange = e => {
+$('music').onchange = async e => {
   const f = e.target.files[0];
+  e.target.value = '';
   if (!f || rec) return;
   stop();
-  m.src = URL.createObjectURL(f);
-  $('musicName').textContent = f.name;
-  e.target.value = '';
+  const buf = await decode(f);
+  if (buf) { musicBuf = buf; $('musicName').textContent = f.name; }
 };
 $('noMusic').onclick = () => {
   if (rec) return;
-  m.pause();
-  m.removeAttribute('src');
-  m.load();
+  stopMusic();
+  musicBuf = null;
   $('musicName').textContent = 'なし';
+};
+function showSfx() {
+  list($('sfxList'), sfx, x => `${x.at}秒 ${x.name}`, [
+    ['試し聞き', i => { initAudio(); setTimeout(() => playSfx(sfx[i].buf)); }],
+    ['削除', i => { sfx.splice(i, 1); setTimeout(showSfx); }]
+  ]);
+}
+$('sfxFile').onchange = async e => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f || rec) return;
+  stop();
+  const buf = await decode(f);
+  if (buf) { sfx.push({ name: f.name, at: +$('sfxAt').value, buf }); showSfx(); }
 };
 $('vol').oninput = () => { if (gain) gain.gain.value = +$('vol').value; };
 
@@ -224,6 +270,9 @@ function draw() {
       g.fillStyle = x.color;
       g.fillText(x.text, 640, x.y, 1200);
     });
+    if (playing) sfx.forEach(x => {
+      if (!fired.has(x) && t >= x.at) { fired.add(x); playSfx(x.buf); }
+    });
     $('seek').value = t;
     $('time').textContent = t.toFixed(1) + '秒';
   }
@@ -234,17 +283,17 @@ draw();
 async function start() {
   playing = true;
   $('play').textContent = '停止';
-  if (m.src) {
-    if (m.duration) m.currentTime = now() % m.duration;
-    m.play().catch(() => {});
-  }
+  fired = new Set(sfx.filter(x => x.at < now() - 0.1));
+  startMusic();
   await v.play();
 }
 
 function stop() {
   playing = false;
   v.pause();
-  m.pause();
+  stopMusic();
+  sfxPlaying.forEach(n => n.stop());
+  sfxPlaying = [];
   $('play').textContent = '再生';
 }
 
@@ -252,9 +301,9 @@ v.onended = async () => {
   if (!playing) return;
   if (cur + 1 < clips.length) {
     if (rec) rec.pause();
-    m.pause();
+    stopMusic();
     await load(cur + 1);
-    if (m.src) m.play().catch(() => {});
+    startMusic();
     await v.play();
     if (rec) rec.resume();
   } else {
@@ -289,7 +338,6 @@ $('export').onclick = async () => {
   stop();
   v.play().catch(() => {});  // iPadで音声つき再生を許可するため
   v.pause();
-  if (m.src) { m.play().catch(() => {}); m.pause(); }
   await load(0);
   const stream = new MediaStream([
     ...cv.captureStream(30).getVideoTracks(),
