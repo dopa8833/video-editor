@@ -71,7 +71,14 @@
     <label>開始<input id="from" type="number" value="0" min="0" step="0.5" style="width:70px">秒</label>
     <label>終了<input id="to" type="number" value="3" min="0" step="0.5" style="width:70px">秒</label>
     <select id="pos"><option value="0.88">下</option><option value="0.5">中央</option><option value="0.12">上</option></select>
-    <input id="color" type="color" value="#ffffff">
+    <label>文字<input id="color" type="color" value="#ffffff"></label>
+    <label>フチ<input id="edge" type="color" value="#000000"></label>
+    <label>外フチ<input id="outer" type="color" value="#ffffff"></label>
+    <label><input id="useOuter" type="checkbox">外フチあり</label>
+    <label>大きさ<input id="fsize" type="range" min="40" max="140" value="64"></label>
+    <label>動き<select id="anim"><option value="">なし</option><option value="pop">ポンッと出る</option><option value="shake">震える</option><option value="wave">波打つ</option><option value="fade">ふわっと出る</option><option value="slide">下からスライド</option><option value="type">1文字ずつ</option></select></label>
+    <button id="pink">ピンク風にする</button>
+    <button id="apply">選んだテロップに適用</button>
     <button id="addText">テロップを追加</button>
   </div>
   <div id="texts"></div>
@@ -107,6 +114,7 @@ function stopMusic() {
   musicSrc = null;
 }
 const rateOf = x => ({ high: 1.4, low: 0.75 })[x.fx] || 1;
+const lenOf = x => x.len ?? x.buf.duration; // 切り取ったあとの音の長さ
 function playSfx(x) {
   const src = audioCtx.createBufferSource(), out = audioCtx.createGain();
   src.buffer = x.buf;
@@ -133,7 +141,7 @@ function playSfx(x) {
   }
   out.connect(audioOut);
   out.connect(audioCtx.destination);
-  src.start();
+  src.start(0, x.off || 0, lenOf(x));
   sfxPlaying.push({ stop() { src.stop(); if (lfo) lfo.stop(); out.disconnect(); } });
 }
 async function decode(file) {
@@ -359,6 +367,15 @@ function block(cls, start, len, label, item, move) {
         showSfx();
       } else {
         selected = { item, cls };
+        if (cls === 'txt') {
+          $('color').value = item.color;
+          $('edge').value = item.edge || '#000000';
+          $('useOuter').checked = !!item.outer;
+          if (item.outer) $('outer').value = item.outer;
+          $('fsize').value = item.size || 64;
+          $('anim').value = item.anim || '';
+          $('pos').value = item.y;
+        }
         $('del').disabled = false;
         renderTL();
       }
@@ -376,7 +393,7 @@ function renderTL() {
     const d = block('vid', startOf(i), c.dur, c.name, c);
     if (c.thumb) d.style.backgroundImage = `url(${c.thumb})`;
   });
-  sfx.forEach(x => block('snd', x.at, x.buf.duration / rateOf(x), '♪ ' + x.name, x, t => { x.at = t; }));
+  sfx.forEach(x => block('snd', x.at, lenOf(x) / rateOf(x), '♪ ' + x.name, x, t => { x.at = t; }));
   texts.forEach(x => block('txt', x.from, x.to - x.from, x.text, x, t => {
     x.to = Math.round((t + x.to - x.from) * 10) / 10;
     x.from = t;
@@ -400,6 +417,7 @@ $('del').onclick = () => {
 $('split').onclick = () => {
   if (rec || loading || !clips.length) return;
   stop();
+  if (selected && selected.cls !== 'vid') { splitItem(selected.item, selected.cls, now()); return; }
   const c = clips[cur], cut = v.currentTime;
   if (cut - c.in < 0.1 || c.out - cut < 0.1) {
     alert('分割したい場所に白い線を合わせてください（動画の端では分割できません）。');
@@ -411,6 +429,26 @@ $('split').onclick = () => {
   refresh();
   load(cur + 1);
 };
+
+function splitItem(x, cls, t) {
+  const start = cls === 'txt' ? x.from : x.at;
+  const end = cls === 'txt' ? x.to : x.at + lenOf(x) / rateOf(x);
+  if (t - start < 0.1 || end - t < 0.1) {
+    alert('選んだブロックの途中に白い線を合わせてください。');
+    return;
+  }
+  const at = Math.round(t * 100) / 100;
+  if (cls === 'txt') {
+    texts.splice(texts.indexOf(x) + 1, 0, { ...x, from: at });
+    x.to = at;
+  } else {
+    const first = (at - x.at) * rateOf(x);
+    sfx.splice(sfx.indexOf(x) + 1, 0, { ...x, at, off: (x.off || 0) + first, len: lenOf(x) - first });
+    x.len = first;
+  }
+  refresh();
+  showSfx();
+}
 
 function seekTo(t) {
   let i = 0;
@@ -455,13 +493,68 @@ function thumb(clip) {
   t.load();
 }
 
+$('pink').onclick = () => {
+  $('color').value = '#ffd1ee';
+  $('edge').value = '#000000';
+  $('outer').value = '#ffd1ee';
+  $('useOuter').checked = true;
+  $('fsize').value = 90;
+};
+$('apply').onclick = () => {
+  if (rec) return;
+  if (selected?.cls !== 'txt' || !texts.includes(selected.item)) {
+    alert('先にタイムラインでテロップ（オレンジ）をタップしてください。');
+    return;
+  }
+  Object.assign(selected.item, styleNow());
+};
+
 $('addText').onclick = () => {
   const text = $('text').value.trim(), from = +$('from').value, to = +$('to').value;
   if (!text || to <= from) { $('msg').textContent = '文字を入力し、終了を開始より後にしてください。'; return; }
-  texts.push({ text, from, to, y: +$('pos').value, color: $('color').value });
+  texts.push({ text, from, to, ...styleNow() });
   $('text').value = '';
   refresh();
 };
+
+function styleNow() {
+  return { y: +$('pos').value, color: $('color').value, edge: $('edge').value,
+    outer: $('useOuter').checked ? $('outer').value : '', size: +$('fsize').value, anim: $('anim').value };
+}
+
+function drawText(x, age) {
+  const W = cv.width, H = cv.height, size = x.size || 64;
+  g.save();
+  g.font = size + 'px ' + fontFamily;
+  g.textAlign = 'left';
+  g.textBaseline = 'middle';
+  g.lineJoin = 'round';
+  const k = Math.min(1, (W - 60) / g.measureText(x.text).width); // はみ出すときは縮める
+  const p = Math.min(1, age / 0.25);
+  let dx = 0, dy = 0, zoom = 1;
+  if (x.anim === 'pop') zoom = p < 1 ? 0.3 + p * 0.9 : 1;
+  if (x.anim === 'shake') { dx = Math.sin(age * 55) * 6; dy = Math.cos(age * 47) * 5; }
+  if (x.anim === 'fade') g.globalAlpha = Math.min(1, age / 0.5);
+  if (x.anim === 'slide') dy = (1 - p) * 80;
+  g.translate(W / 2 + dx, H * x.y + dy);
+  g.scale(k * zoom, k * zoom);
+  const chars = [...x.text];
+  const shown = x.anim === 'type' ? Math.floor(age / 0.08) + 1 : chars.length;
+  const left = -g.measureText(x.text).width / 2;
+  const parts = x.anim === 'wave' ? chars : [chars.slice(0, shown).join('')];
+  const layers = [[x.outer, size * 0.36], [x.edge || '#000000', size * 0.2], [null, 0]];
+  layers.forEach(([color, width]) => {
+    if (color === '') return;
+    let px = left;
+    parts.forEach((part, i) => {
+      const py = x.anim === 'wave' ? Math.sin(age * 7 + i * 0.7) * size * 0.12 : 0;
+      if (color) { g.strokeStyle = color; g.lineWidth = width; g.strokeText(part, px, py); }
+      else { g.fillStyle = x.color; g.fillText(part, px, py); }
+      px += g.measureText(part).width;
+    });
+  });
+  g.restore();
+}
 
 function draw() {
   const W = cv.width, H = cv.height;
@@ -476,17 +569,7 @@ function draw() {
       g.drawImage(v, (W - w) / 2, (H - h) / 2, w, h);
     }
     const t = now();
-    g.font = '64px ' + fontFamily;
-    g.textAlign = 'center';
-    g.textBaseline = 'middle';
-    g.lineWidth = 10;
-    g.lineJoin = 'round';
-    g.strokeStyle = '#000';
-    texts.filter(x => t >= x.from && t < x.to).forEach(x => {
-      g.strokeText(x.text, W / 2, H * x.y, W - 60);
-      g.fillStyle = x.color;
-      g.fillText(x.text, W / 2, H * x.y, W - 60);
-    });
+    texts.filter(x => t >= x.from && t < x.to).forEach(x => drawText(x, t - x.from));
     if (playing) sfx.forEach(x => {
       if (!fired.has(x) && t >= x.at) { fired.add(x); playSfx(x); }
     });
